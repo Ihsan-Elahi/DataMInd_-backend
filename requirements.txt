@@ -50,4 +50,6 @@ ultralytics-platform==0.1.117
 ultralytics-thop==2.2.5
 urllib3==2.8.0
 uvicorn==0.54.0
-python-dotenv
+python-dotenv==1.2.4
+SQLAlchemy==2.1.9
+psycopg[binary]==3.3.9
