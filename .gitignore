@@ -1,0 +1,32 @@
+# Secrets (never commit)
+.env*
+!.env.example
+jwt_secret.key
+
+# Local data created at runtime
+users.db
+*.db
+*.sqlite3
+/uploads/
+/results/
+/jobs/
+
+# Python
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Model training/inference output
+runs/
+
+# Editor / OS
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
+*.log
