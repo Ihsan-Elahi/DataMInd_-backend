@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import math
+import mimetypes
 import smtplib
 from email.message import EmailMessage
 from dotenv import load_dotenv
@@ -10,23 +11,46 @@ import os
 import re
 import secrets
 import shutil
-import sqlite3
 import threading
 import uuid
 import zipfile
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
+from io import BytesIO
 from pathlib import Path
-from typing import Optional
+from pathlib import PurePosixPath
+from typing import Literal, Optional
 
 import bcrypt
 import jwt
-from fastapi import BackgroundTasks, Depends, FastAPI, File, HTTPException, UploadFile
+from fastapi import (
+    BackgroundTasks,
+    Depends,
+    FastAPI,
+    File,
+    HTTPException,
+    Query,
+    Response,
+    UploadFile,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from PIL import Image, ImageOps
 from pydantic import BaseModel, Field
+from sqlalchemy import delete, select
+from sqlalchemy.exc import IntegrityError
 from ultralytics import YOLO
+
+from database import (
+    Job,
+    PasswordReset,
+    PendingSignup,
+    User,
+    create_tables,
+    session_scope,
+)
 
 logger = logging.getLogger("ai_dataset_platform")
 
@@ -35,8 +59,7 @@ load_dotenv(BASE_DIR / ".env")
 MODEL_PATH = BASE_DIR / "models" / "map89.pt"
 UPLOAD_DIR = BASE_DIR / "uploads"
 RESULTS_DIR = BASE_DIR / "results"
-JOBS_DIR = BASE_DIR / "jobs"
-for folder in (UPLOAD_DIR, RESULTS_DIR, JOBS_DIR):
+for folder in (UPLOAD_DIR, RESULTS_DIR):
     folder.mkdir(exist_ok=True)
 
 MODEL_ID = "local-map89"
@@ -51,11 +74,9 @@ DEFAULT_IMAGE_SIZE = 640
 
 model = None
 model_lock = threading.Lock()   # only one prediction at a time
-jobs_lock = threading.Lock()    # protects job JSON files
 
 # ---------- auth helpers ----------
 
-DB_PATH = BASE_DIR / "users.db"
 SECRET_FILE = BASE_DIR / "jwt_secret.key"
 TOKEN_HOURS = 24
 OTP_MINUTES = int(os.getenv("OTP_MINUTES", "5"))
@@ -64,13 +85,10 @@ OTP_RESEND_SECONDS = int(os.getenv("OTP_RESEND_SECONDS", "60"))
 OTP_MAX_RESENDS = int(os.getenv("OTP_MAX_RESENDS", "5"))
 
 SMTP_HOST = os.getenv("SMTP_HOST", "").strip()
-SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))
+SMTP_PORT = int(os.getenv("SMTP_PORT", "2525"))
 SMTP_USER = os.getenv("SMTP_USER", "")
 SMTP_PASSWORD = os.getenv("SMTP_PASSWORD", "")
-SMTP_FROM = os.getenv(
-    "SMTP_FROM",
-    "DataMind <noreply@datamind.test>"
-)
+SMTP_FROM = os.getenv("SMTP_FROM", "").strip()
 bearer = HTTPBearer(auto_error=False)
 DUMMY_HASH = bcrypt.hashpw(b"dummy-password", bcrypt.gensalt())
 
@@ -89,72 +107,8 @@ def load_secret() -> str:
 JWT_SECRET = load_secret()
 
 
-def db_connect():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
-
-
-
 def init_db() -> None:
-    with closing(db_connect()) as conn:
-
-        # Existing user accounts
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS users (
-                id TEXT PRIMARY KEY,
-                email TEXT NOT NULL UNIQUE,
-                name TEXT NOT NULL,
-                password_hash TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            )
-            """
-        )
-
-        conn.execute("DROP TABLE IF EXISTS login_otps")
-        conn.execute("DROP TABLE IF EXISTS registration_otps")
-        conn.execute("DROP TABLE IF EXISTS pending_registrations")
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS pending_signups (
-                email TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                password_hash TEXT NOT NULL,
-                otp_hash TEXT NOT NULL,
-                expires_at TEXT NOT NULL,
-                attempts INTEGER NOT NULL DEFAULT 0,
-                resend_count INTEGER NOT NULL DEFAULT 0,
-                last_sent_at TEXT NOT NULL
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS password_resets (
-                email TEXT PRIMARY KEY,
-                otp_hash TEXT NOT NULL,
-                expires_at TEXT NOT NULL,
-                attempts INTEGER NOT NULL DEFAULT 0,
-                resend_count INTEGER NOT NULL DEFAULT 0,
-                last_sent_at TEXT NOT NULL
-            )
-            """
-        )
-
-        conn.commit()
-
-
-
-def db_query_one(sql, params=()):
-    with closing(db_connect()) as conn:
-        return conn.execute(sql, params).fetchone()
-
-
-def db_execute(sql, params=()):
-    with closing(db_connect()) as conn:
-        conn.execute(sql, params)
-        conn.commit()
+    create_tables()
 
 
 def generate_otp() -> str:
@@ -177,7 +131,8 @@ def hash_otp(email: str, otp: str) -> str:
 def send_otp_email(email: str, otp: str, purpose: str = "registration") -> None:
     """Send a verification code through the configured SMTP service."""
 
-    if not SMTP_HOST or not SMTP_USER or not SMTP_PASSWORD:
+    if not SMTP_HOST or not SMTP_USER or not SMTP_PASSWORD or not SMTP_FROM:
+        logger.warning("SMTP configuration is incomplete; email delivery unavailable")
         raise HTTPException(
             status_code=503,
             detail="Could not send the verification email. Please try again.",
@@ -235,7 +190,8 @@ DataMind Team
             server.login(SMTP_USER, SMTP_PASSWORD)
             server.send_message(message)
 
-    except (smtplib.SMTPException, OSError):
+    except (smtplib.SMTPException, OSError) as error:
+        logger.error("SMTP email delivery failed (%s)", type(error).__name__)
         raise HTTPException(
             status_code=503,
             detail="Could not send the verification email. Please try again.",
@@ -263,12 +219,11 @@ def get_current_user(
         payload = jwt.decode(credentials.credentials, JWT_SECRET, algorithms=["HS256"])
     except jwt.PyJWTError:
         raise HTTPException(status_code=401, detail="Invalid or expired token")
-    row = db_query_one(
-        "SELECT id, email, name FROM users WHERE id = ?", (payload.get("sub"),)
-    )
-    if row is None:
-        raise HTTPException(status_code=401, detail="Invalid or expired token")
-    return dict(row)
+    with session_scope() as session:
+        user = session.get(User, payload.get("sub"))
+        if user is None:
+            raise HTTPException(status_code=401, detail="Invalid or expired token")
+        return {"id": user.id, "email": user.email, "name": user.name}
 
 
 def get_owned_job(job_id: str, user: dict) -> dict:
@@ -283,6 +238,44 @@ def now_iso():
     return datetime.now(timezone.utc).isoformat()
 
 
+def parse_datetime(value):
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        parsed = datetime.fromisoformat(value)
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def datetime_to_iso(value):
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.isoformat()
+
+
+def job_to_dict(job: Job) -> dict:
+    return {
+        "id": job.id,
+        "owner_id": job.owner_id,
+        "model_id": job.model_id,
+        "model_name": job.model_name,
+        "status": job.status,
+        "progress": job.progress,
+        "created_at": datetime_to_iso(job.created_at),
+        "completed_at": datetime_to_iso(job.completed_at),
+        "error_message": job.error_message,
+        "file_name": job.file_name,
+        "options": job.options or {},
+        "total_images": job.total_images,
+        "summary": job.summary,
+    }
+
+
 def parse_job_id(job_id: str) -> str:
     try:
         return str(uuid.UUID(job_id))
@@ -290,32 +283,55 @@ def parse_job_id(job_id: str) -> str:
         raise HTTPException(status_code=404, detail="Job not found")
 
 
-def job_path(job_id: str) -> Path:
-    return JOBS_DIR / f"{job_id}.json"
-
-
 def read_job(job_id: str) -> dict:
     job_id = parse_job_id(job_id)
-    path = job_path(job_id)
-    with jobs_lock:
-        if not path.exists():
+    with session_scope() as session:
+        job = session.get(Job, job_id)
+        if job is None:
             raise HTTPException(status_code=404, detail="Job not found")
-        return json.loads(path.read_text(encoding="utf-8"))
+        return job_to_dict(job)
 
 
 def write_job(job: dict) -> None:
-    path = job_path(job["id"])
-    tmp_path = path.with_suffix(".tmp")
-    with jobs_lock:
-        tmp_path.write_text(json.dumps(job, indent=2), encoding="utf-8")
-        tmp_path.replace(path)
+    job_id = parse_job_id(job["id"])
+    with session_scope() as session:
+        record = session.get(Job, job_id)
+        if record is None:
+            record = Job(id=job_id)
+            session.add(record)
+        for field in (
+            "owner_id",
+            "model_id",
+            "model_name",
+            "status",
+            "progress",
+            "error_message",
+            "file_name",
+            "options",
+            "total_images",
+            "summary",
+        ):
+            if field in job:
+                setattr(record, field, job[field])
+        if "created_at" in job:
+            record.created_at = parse_datetime(job["created_at"])
+        if "completed_at" in job:
+            record.completed_at = parse_datetime(job["completed_at"])
 
 
 def update_job(job_id: str, **changes) -> dict:
-    job = read_job(job_id)
-    job.update(changes)
-    write_job(job)
-    return job
+    job_id = parse_job_id(job_id)
+    with session_scope() as session:
+        record = session.scalar(
+            select(Job).where(Job.id == job_id).with_for_update()
+        )
+        if record is None:
+            raise HTTPException(status_code=404, detail="Job not found")
+        for field, value in changes.items():
+            if field in {"created_at", "completed_at"}:
+                value = parse_datetime(value)
+            setattr(record, field, value)
+        return job_to_dict(record)
 
 
 def list_images(folder: Path):
@@ -376,15 +392,163 @@ def safe_extract(zip_path: Path, target: Path) -> None:
 
 def mark_stale_jobs() -> None:
     """Jobs interrupted by a server restart can never finish."""
-    for path in JOBS_DIR.glob("*.json"):
-        try:
-            job = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if job.get("status") in {"QUEUED", "PROCESSING", "PACKAGING"}:
-            job["status"] = "FAILED"
-            job["error_message"] = "The server restarted before this job finished."
-            write_job(job)
+    with session_scope() as session:
+        stale_jobs = session.scalars(
+            select(Job).where(
+                Job.status.in_({"QUEUED", "PROCESSING", "PACKAGING"})
+            )
+        )
+        for job in stale_jobs:
+            job.status = "FAILED"
+            job.error_message = "The server restarted before this job finished."
+
+
+def create_result_readme(job: dict, summary: dict) -> str:
+    options = job.get("options") or summary.get("options") or {}
+    confidence = options.get("confidence_threshold", "Not recorded")
+    image_size = options.get("image_size", "Not recorded")
+    return f"""# AI Dataset Platform inference results
+
+This archive contains the predictions and annotated images generated for one dataset job.
+
+## Archive contents
+
+- `results/predictions.json` contains one prediction record for each source image.
+- `report/summary.json` contains aggregate counts and the inference settings.
+- `manifest.json` contains `job_id`, `model_id`, `created_at`, `generated_at`, and `files`. The `files` array lists the prediction, summary, and annotated-image paths.
+- `results/annotated_images/` contains annotated copies of processed images. Filenames have a sequence number followed by the source image filename.
+- `README.md` explains the files and prediction format in this archive.
+
+## Prediction format
+
+`results/predictions.json` is a JSON array. Each item contains:
+
+- `image`: the source image path relative to the uploaded dataset.
+- `detections`: an array of detected objects; it is empty when no objects were detected.
+- `error`: present only when processing that image failed; its value is `Could not process image`.
+
+Each detection contains:
+
+- `class_id`: the model's numeric class index.
+- `class_name`: the model's class label.
+- `confidence`: the model confidence score, rounded to four decimal places.
+- `box`: `[x1, y1, x2, y2]` bounding-box coordinates in image pixels, rounded to two decimal places.
+
+## Summary format
+
+`report/summary.json` is an object containing:
+
+- `job_id` and `model`: the job and model identifiers.
+- `options`: `confidence_threshold` and `image_size`, the inference settings used.
+- `total_images`: the number of source images.
+- `processed_images`: the number processed without an image error.
+- `failed_images`: the number that could not be processed.
+- `images_with_detections`: the number of images with at least one detection.
+- `total_detections`: the number of detections across all images.
+- `class_counts`: detection counts grouped by class name.
+
+## Settings used for this job
+
+- Confidence threshold (`confidence_threshold`): `{confidence}`
+- Image size (`image_size`): `{image_size}`
+
+To review a result, match an item in `predictions.json` by its `image` path, then inspect its detections. A confidence score is the model's confidence for that detection; the `box` gives its location. If an item has an `error`, that image could not be processed.
+"""
+
+
+def package_result_zip(
+    out_dir: Path, job: dict, annotated_files: list[Path], summary: dict
+) -> None:
+    with zipfile.ZipFile(out_dir / "result.zip", "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.write(out_dir / "predictions.json", "results/predictions.json")
+        archive.write(out_dir / "summary.json", "report/summary.json")
+        archive.write(out_dir / "manifest.json", "manifest.json")
+        for file in annotated_files:
+            archive.write(file, f"results/annotated_images/{file.name}")
+        archive.writestr("README.md", create_result_readme(job, summary))
+
+
+@lru_cache(maxsize=32)
+def load_gallery_predictions(path: str, modified_ns: int, file_size: int) -> list:
+    try:
+        predictions = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        raise HTTPException(status_code=500, detail="Gallery results are unavailable.")
+    if not isinstance(predictions, list) or any(
+        not isinstance(record, dict) for record in predictions
+    ):
+        raise HTTPException(status_code=500, detail="Gallery results are unavailable.")
+    return predictions
+
+
+@lru_cache(maxsize=64)
+def create_gallery_thumbnail(
+    path: str, modified_ns: int, file_size: int
+) -> bytes:
+    with Image.open(path) as source:
+        image = ImageOps.exif_transpose(source)
+        image.thumbnail((480, 480), Image.Resampling.LANCZOS)
+        if "A" in image.getbands():
+            rgba = image.convert("RGBA")
+            output_image = Image.new("RGB", rgba.size, "white")
+            output_image.paste(rgba, mask=rgba.getchannel("A"))
+        else:
+            output_image = image.convert("RGB")
+        output = BytesIO()
+        output_image.save(output, format="JPEG", quality=82, optimize=True)
+        return output.getvalue()
+
+
+def gallery_predictions_file(job_id: str) -> Path:
+    results_root = RESULTS_DIR.resolve()
+    job_dir = RESULTS_DIR / job_id
+    predictions_path = job_dir / "predictions.json"
+    try:
+        if job_dir.is_symlink() or predictions_path.is_symlink():
+            raise HTTPException(status_code=404, detail="Results not found")
+        resolved_job_dir = job_dir.resolve(strict=True)
+        resolved_predictions_path = predictions_path.resolve(strict=True)
+        if (
+            resolved_job_dir.parent != results_root
+            or resolved_predictions_path.parent != resolved_job_dir
+            or not resolved_predictions_path.is_file()
+        ):
+            raise HTTPException(status_code=404, detail="Results not found")
+    except (OSError, RuntimeError, ValueError):
+        raise HTTPException(status_code=404, detail="Results not found")
+    return resolved_predictions_path
+
+
+def gallery_image_path(job_id: str, image_index: int, source_name: str) -> Path:
+    filename = PurePosixPath(source_name.replace("\\", "/")).name
+    if not filename or filename in {".", ".."}:
+        raise HTTPException(status_code=404, detail="Image not found")
+    if Path(filename).suffix.lower() not in IMAGE_EXTENSIONS:
+        raise HTTPException(status_code=404, detail="Image not found")
+
+    results_root = RESULTS_DIR.resolve()
+    job_dir = RESULTS_DIR / job_id
+    annotated_dir = job_dir / "annotated_images"
+    try:
+        if job_dir.is_symlink() or annotated_dir.is_symlink():
+            raise HTTPException(status_code=404, detail="Image not found")
+        resolved_job_dir = job_dir.resolve(strict=True)
+        resolved_annotated_dir = annotated_dir.resolve(strict=True)
+        if (
+            resolved_job_dir.parent != results_root
+            or resolved_annotated_dir.parent != resolved_job_dir
+        ):
+            raise HTTPException(status_code=404, detail="Image not found")
+
+        image_path = annotated_dir / f"{image_index:05d}_{filename}"
+        if image_path.is_symlink() or not image_path.is_file():
+            raise HTTPException(status_code=404, detail="Image not found")
+        resolved_image_path = image_path.resolve(strict=True)
+        if resolved_image_path.parent != resolved_annotated_dir:
+            raise HTTPException(status_code=404, detail="Image not found")
+    except (OSError, RuntimeError, ValueError):
+        raise HTTPException(status_code=404, detail="Image not found")
+    return resolved_image_path
 
 
 # ---------- inference worker ----------
@@ -484,12 +648,7 @@ def run_inference_job(job_id: str) -> None:
         }
         manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
-        with zipfile.ZipFile(out_dir / "result.zip", "w", zipfile.ZIP_DEFLATED) as archive:
-            archive.write(predictions_path, "results/predictions.json")
-            archive.write(summary_path, "report/summary.json")
-            archive.write(manifest_path, "manifest.json")
-            for file in annotated_files:
-                archive.write(file, f"results/annotated_images/{file.name}")
+        package_result_zip(out_dir, job, annotated_files, summary)
 
         update_job(
             job_id,
@@ -599,24 +758,16 @@ def normalize_signup_email(value: str) -> str:
 
 
 def delete_expired_pending_signups(except_email: Optional[str] = None) -> None:
-    now = now_iso()
-    if except_email is None:
-        db_execute("DELETE FROM pending_signups WHERE expires_at <= ?", (now,))
-    else:
-        db_execute(
-            "DELETE FROM pending_signups WHERE expires_at <= ? AND email <> ?",
-            (now, except_email),
-        )
+    now = datetime.now(timezone.utc)
+    statement = delete(PendingSignup).where(PendingSignup.expires_at <= now)
+    if except_email is not None:
+        statement = statement.where(PendingSignup.email != except_email)
+    with session_scope() as session:
+        session.execute(statement)
 
 
-def resend_wait_seconds(last_sent_at: str) -> int:
-    try:
-        previous_time = datetime.fromisoformat(last_sent_at)
-        if previous_time.tzinfo is None:
-            previous_time = previous_time.replace(tzinfo=timezone.utc)
-    except (ValueError, TypeError):
-        return 0
-
+def resend_wait_seconds(last_sent_at) -> int:
+    previous_time = parse_datetime(last_sent_at)
     elapsed = (datetime.now(timezone.utc) - previous_time).total_seconds()
     return max(0, math.ceil(OTP_RESEND_SECONDS - elapsed))
 
@@ -624,7 +775,10 @@ def resend_wait_seconds(last_sent_at: str) -> int:
 def send_registration_code(email: str, otp: str) -> None:
     try:
         send_otp_email(email, otp, purpose="registration")
-    except Exception:
+    except HTTPException:
+        raise
+    except Exception as error:
+        logger.error("Registration email delivery failed (%s)", type(error).__name__)
         raise HTTPException(
             status_code=503,
             detail="Could not send the verification email. Please try again.",
@@ -656,17 +810,17 @@ def request_registration_otp(payload: RegisterRequest):
         raise HTTPException(status_code=400, detail="Password is too long.")
 
     delete_expired_pending_signups()
-    if db_query_one("SELECT id FROM users WHERE email = ?", (email,)):
+    with session_scope() as session:
+        user = session.scalar(select(User.id).where(User.email == email))
+        pending = session.get(PendingSignup, email)
+    if user:
         raise HTTPException(
             status_code=409,
             detail="This account is already registered. Please sign in.",
         )
 
-    pending = db_query_one(
-        "SELECT last_sent_at FROM pending_signups WHERE email = ?", (email,)
-    )
     if pending:
-        wait_seconds = resend_wait_seconds(pending["last_sent_at"])
+        wait_seconds = resend_wait_seconds(pending.last_sent_at)
         if wait_seconds:
             raise HTTPException(
                 status_code=429,
@@ -682,26 +836,18 @@ def request_registration_otp(payload: RegisterRequest):
     now = datetime.now(timezone.utc)
     password_hash = bcrypt.hashpw(password_bytes, bcrypt.gensalt()).decode("utf-8")
     otp_hash = hash_otp(email, otp)
-    expires_at = (now + timedelta(minutes=OTP_MINUTES)).isoformat()
-    last_sent_at = now.isoformat()
-
-    db_execute(
-        """
-        INSERT INTO pending_signups
-            (email, name, password_hash, otp_hash, expires_at, attempts,
-             resend_count, last_sent_at)
-        VALUES (?, ?, ?, ?, ?, 0, 0, ?)
-        ON CONFLICT(email) DO UPDATE SET
-            name = excluded.name,
-            password_hash = excluded.password_hash,
-            otp_hash = excluded.otp_hash,
-            expires_at = excluded.expires_at,
-            attempts = 0,
-            resend_count = 0,
-            last_sent_at = excluded.last_sent_at
-        """,
-        (email, name, password_hash, otp_hash, expires_at, last_sent_at),
-    )
+    with session_scope() as session:
+        pending = session.get(PendingSignup, email)
+        if pending is None:
+            pending = PendingSignup(email=email)
+            session.add(pending)
+        pending.name = name
+        pending.password_hash = password_hash
+        pending.otp_hash = otp_hash
+        pending.expires_at = now + timedelta(minutes=OTP_MINUTES)
+        pending.attempts = 0
+        pending.resend_count = 0
+        pending.last_sent_at = now
     return signup_otp_response(email)
 
 
@@ -712,112 +858,95 @@ def verify_registration_otp(payload: RegistrationOTPVerifyRequest):
     if not re.fullmatch(r"\d{6}", otp):
         raise HTTPException(status_code=400, detail="Enter the 6-digit code")
 
-    delete_expired_pending_signups(except_email=email)
-    with closing(db_connect()) as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        pending = conn.execute(
-            "SELECT name, password_hash, otp_hash, expires_at, attempts "
-            "FROM pending_signups WHERE email = ?",
-            (email,),
-        ).fetchone()
+    failure = None
+    verified_user = None
+    with session_scope() as session:
+        pending = session.scalar(
+            select(PendingSignup)
+            .where(PendingSignup.email == email)
+            .with_for_update()
+        )
 
         if pending is None:
-            conn.rollback()
-            raise HTTPException(
-                status_code=400,
-                detail="No sign up is waiting for this email. Please sign up again.",
+            failure = (
+                400,
+                "No sign up is waiting for this email. Please sign up again.",
             )
-
-        try:
-            expires_at = datetime.fromisoformat(pending["expires_at"])
-            if expires_at.tzinfo is None:
-                expires_at = expires_at.replace(tzinfo=timezone.utc)
-        except (ValueError, TypeError):
-            expires_at = datetime.min.replace(tzinfo=timezone.utc)
-
-        if datetime.now(timezone.utc) >= expires_at:
-            conn.execute("DELETE FROM pending_signups WHERE email = ?", (email,))
-            conn.commit()
-            raise HTTPException(
-                status_code=400,
-                detail="The code has expired. Please request a new one.",
+        elif datetime.now(timezone.utc) >= parse_datetime(pending.expires_at):
+            session.delete(pending)
+            failure = (
+                400,
+                "The code has expired. Please request a new one.",
             )
-
-        submitted_hash = hash_otp(email, otp)
-        if not hmac.compare_digest(submitted_hash, pending["otp_hash"]):
-            attempts = pending["attempts"] + 1
+        elif not hmac.compare_digest(hash_otp(email, otp), pending.otp_hash):
+            attempts = pending.attempts + 1
             if attempts >= OTP_MAX_ATTEMPTS:
-                conn.execute("DELETE FROM pending_signups WHERE email = ?", (email,))
-                conn.commit()
-                raise HTTPException(
-                    status_code=429,
-                    detail="Too many incorrect attempts. Please sign up again.",
+                session.delete(pending)
+                failure = (
+                    429,
+                    "Too many incorrect attempts. Please sign up again.",
                 )
-
-            conn.execute(
-                "UPDATE pending_signups SET attempts = ? WHERE email = ?",
-                (attempts, email),
+            else:
+                pending.attempts = attempts
+                failure = (
+                    400,
+                    f"Incorrect code. {OTP_MAX_ATTEMPTS - attempts} attempts left.",
+                )
+        else:
+            verified_user = User(
+                id=str(uuid.uuid4()),
+                email=email,
+                name=pending.name,
+                password_hash=pending.password_hash,
+                created_at=datetime.now(timezone.utc),
             )
-            conn.commit()
-            attempts_left = OTP_MAX_ATTEMPTS - attempts
-            raise HTTPException(
-                status_code=400,
-                detail=f"Incorrect code. {attempts_left} attempts left.",
-            )
+            try:
+                with session.begin_nested():
+                    session.add(verified_user)
+                    session.flush()
+            except IntegrityError:
+                session.delete(pending)
+                failure = (
+                    409,
+                    "This account is already registered. Please sign in.",
+                )
+            else:
+                session.delete(pending)
 
-        user = {
-            "id": str(uuid.uuid4()),
-            "email": email,
-            "name": pending["name"],
+    if failure:
+        raise HTTPException(status_code=failure[0], detail=failure[1])
+    return make_session(
+        {
+            "id": verified_user.id,
+            "email": verified_user.email,
+            "name": verified_user.name,
         }
-        try:
-            conn.execute(
-                "INSERT INTO users (id, email, name, password_hash, created_at) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (
-                    user["id"],
-                    user["email"],
-                    user["name"],
-                    pending["password_hash"],
-                    now_iso(),
-                ),
-            )
-        except sqlite3.IntegrityError:
-            conn.execute("DELETE FROM pending_signups WHERE email = ?", (email,))
-            conn.commit()
-            raise HTTPException(
-                status_code=409,
-                detail="This account is already registered. Please sign in.",
-            ) from None
-
-        conn.execute("DELETE FROM pending_signups WHERE email = ?", (email,))
-        conn.commit()
-
-    return make_session(user)
+    )
 
 
 @app.post("/api/auth/register/resend-otp")
 def resend_registration_otp(payload: RegistrationOTPResendRequest):
     email = normalize_signup_email(payload.email)
     delete_expired_pending_signups(except_email=email)
-    pending = db_query_one(
-        "SELECT resend_count, last_sent_at FROM pending_signups WHERE email = ?",
-        (email,),
-    )
+    with session_scope() as session:
+        pending = session.get(PendingSignup, email)
     if pending is None:
         raise HTTPException(
             status_code=400,
             detail="No sign up is waiting for this email. Please sign up again.",
         )
 
-    if pending["resend_count"] >= OTP_MAX_RESENDS:
-        db_execute("DELETE FROM pending_signups WHERE email = ?", (email,))
+    if pending.resend_count >= OTP_MAX_RESENDS:
+        with session_scope() as session:
+            pending = session.get(PendingSignup, email)
+            if pending is not None:
+                session.delete(pending)
         raise HTTPException(
             status_code=429,
             detail="Too many codes requested. Please sign up again.",
         )
 
-    wait_seconds = resend_wait_seconds(pending["last_sent_at"])
+    wait_seconds = resend_wait_seconds(pending.last_sent_at)
     if wait_seconds:
         raise HTTPException(
             status_code=429,
@@ -831,20 +960,14 @@ def resend_registration_otp(payload: RegistrationOTPResendRequest):
     send_registration_code(email, otp)
 
     now = datetime.now(timezone.utc)
-    db_execute(
-        """
-        UPDATE pending_signups
-        SET otp_hash = ?, expires_at = ?, attempts = 0,
-            resend_count = resend_count + 1, last_sent_at = ?
-        WHERE email = ?
-        """,
-        (
-            hash_otp(email, otp),
-            (now + timedelta(minutes=OTP_MINUTES)).isoformat(),
-            now.isoformat(),
-            email,
-        ),
-    )
+    with session_scope() as session:
+        pending = session.get(PendingSignup, email)
+        if pending is not None:
+            pending.otp_hash = hash_otp(email, otp)
+            pending.expires_at = now + timedelta(minutes=OTP_MINUTES)
+            pending.attempts = 0
+            pending.resend_count += 1
+            pending.last_sent_at = now
     return signup_otp_response(email)
 
 
@@ -852,24 +975,35 @@ def resend_registration_otp(payload: RegistrationOTPResendRequest):
 def login(payload: LoginRequest):
     email = payload.email.strip().lower()
     password_bytes = payload.password.encode("utf-8")
-    row = db_query_one(
-        "SELECT id, email, name, password_hash FROM users WHERE email = ?", (email,)
-    )
-    stored_hash = row["password_hash"].encode("utf-8") if row else DUMMY_HASH
+    with session_scope() as session:
+        user = session.scalar(select(User).where(User.email == email))
+        user_data = (
+            {
+                "id": user.id,
+                "email": user.email,
+                "name": user.name,
+                "password_hash": user.password_hash,
+            }
+            if user is not None
+            else None
+        )
+    stored_hash = user_data["password_hash"].encode("utf-8") if user_data else DUMMY_HASH
 
     password_ok = len(password_bytes) <= 72 and bcrypt.checkpw(
         password_bytes, stored_hash
     )
-    if row is None or not password_ok:
+    if user_data is None or not password_ok:
         raise HTTPException(status_code=401, detail="Incorrect email or password")
-    return make_session(dict(row))
+    return make_session(user_data)
 
 
 def send_password_reset_code(email: str, otp: str) -> None:
     try:
         send_otp_email(email, otp, purpose="password_reset")
-    except Exception:
-        logger.exception("Password reset email could not be sent")
+    except HTTPException:
+        return
+    except Exception as error:
+        logger.error("Password reset email delivery failed (%s)", type(error).__name__)
 
 
 def password_reset_response(email: str) -> dict:
@@ -891,61 +1025,46 @@ def request_password_reset_otp(
 ):
     email = normalize_signup_email(payload.email)
     now = datetime.now(timezone.utc)
-    now_text = now.isoformat()
     otp_to_send = None
 
-    with closing(db_connect()) as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        conn.execute("DELETE FROM password_resets WHERE expires_at <= ?", (now_text,))
+    with session_scope() as session:
+        session.execute(
+            delete(PasswordReset).where(PasswordReset.expires_at <= now)
+        )
 
-        user_exists = conn.execute(
-            "SELECT id FROM users WHERE email = ?", (email,)
-        ).fetchone()
+        user_exists = session.scalar(select(User.id).where(User.email == email))
         if user_exists:
-            pending = conn.execute(
-                """
-                SELECT resend_count, last_sent_at
-                FROM password_resets
-                WHERE email = ?
-                """,
-                (email,),
-            ).fetchone()
-
+            pending = session.scalar(
+                select(PasswordReset)
+                .where(PasswordReset.email == email)
+                .with_for_update()
+            )
             if pending is None:
                 otp_to_send = generate_otp()
-                conn.execute(
-                    """
-                    INSERT INTO password_resets
-                        (email, otp_hash, expires_at, attempts, resend_count, last_sent_at)
-                    VALUES (?, ?, ?, 0, 0, ?)
-                    """,
-                    (
-                        email,
-                        hash_otp(f"password-reset:{email}", otp_to_send),
-                        (now + timedelta(minutes=OTP_MINUTES)).isoformat(),
-                        now_text,
-                    ),
+                session.add(
+                    PasswordReset(
+                        email=email,
+                        otp_hash=hash_otp(
+                            f"password-reset:{email}", otp_to_send
+                        ),
+                        expires_at=now + timedelta(minutes=OTP_MINUTES),
+                        attempts=0,
+                        resend_count=0,
+                        last_sent_at=now,
+                    )
                 )
             elif (
-                resend_wait_seconds(pending["last_sent_at"]) == 0
-                and pending["resend_count"] < OTP_MAX_RESENDS
+                resend_wait_seconds(pending.last_sent_at) == 0
+                and pending.resend_count < OTP_MAX_RESENDS
             ):
                 otp_to_send = generate_otp()
-                conn.execute(
-                    """
-                    UPDATE password_resets
-                    SET otp_hash = ?, expires_at = ?, attempts = 0,
-                        resend_count = resend_count + 1, last_sent_at = ?
-                    WHERE email = ?
-                    """,
-                    (
-                        hash_otp(f"password-reset:{email}", otp_to_send),
-                        (now + timedelta(minutes=OTP_MINUTES)).isoformat(),
-                        now_text,
-                        email,
-                    ),
+                pending.otp_hash = hash_otp(
+                    f"password-reset:{email}", otp_to_send
                 )
-        conn.commit()
+                pending.expires_at = now + timedelta(minutes=OTP_MINUTES)
+                pending.attempts = 0
+                pending.resend_count += 1
+                pending.last_sent_at = now
 
     if otp_to_send is not None:
         background_tasks.add_task(send_password_reset_code, email, otp_to_send)
@@ -967,56 +1086,42 @@ def reset_password(payload: PasswordResetRequest):
     if len(password_bytes) > 72:
         raise HTTPException(status_code=400, detail="Password is too long.")
 
-    with closing(db_connect()) as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        pending = conn.execute(
-            """
-            SELECT otp_hash, expires_at, attempts
-            FROM password_resets
-            WHERE email = ?
-            """,
-            (email,),
-        ).fetchone()
+    failure = None
+    with session_scope() as session:
+        pending = session.scalar(
+            select(PasswordReset)
+            .where(PasswordReset.email == email)
+            .with_for_update()
+        )
 
         if pending is None:
-            conn.rollback()
-            raise HTTPException(status_code=400, detail=PASSWORD_RESET_ERROR)
-
-        try:
-            expires_at = datetime.fromisoformat(pending["expires_at"])
-            if expires_at.tzinfo is None:
-                expires_at = expires_at.replace(tzinfo=timezone.utc)
-        except (ValueError, TypeError):
-            expires_at = datetime.min.replace(tzinfo=timezone.utc)
-
-        if datetime.now(timezone.utc) >= expires_at:
-            conn.execute("DELETE FROM password_resets WHERE email = ?", (email,))
-            conn.commit()
-            raise HTTPException(status_code=400, detail=PASSWORD_RESET_ERROR)
-
-        submitted_hash = hash_otp(f"password-reset:{email}", payload.otp)
-        if not hmac.compare_digest(submitted_hash, pending["otp_hash"]):
-            attempts = pending["attempts"] + 1
-            if attempts >= OTP_MAX_ATTEMPTS:
-                conn.execute("DELETE FROM password_resets WHERE email = ?", (email,))
+            failure = PASSWORD_RESET_ERROR
+        elif datetime.now(timezone.utc) >= parse_datetime(pending.expires_at):
+            session.delete(pending)
+            failure = PASSWORD_RESET_ERROR
+        elif not hmac.compare_digest(
+            hash_otp(f"password-reset:{email}", payload.otp),
+            pending.otp_hash,
+        ):
+            pending.attempts += 1
+            if pending.attempts >= OTP_MAX_ATTEMPTS:
+                session.delete(pending)
+            failure = PASSWORD_RESET_ERROR
+        else:
+            user = session.scalar(
+                select(User).where(User.email == email).with_for_update()
+            )
+            if user is None:
+                session.delete(pending)
+                failure = PASSWORD_RESET_ERROR
             else:
-                conn.execute(
-                    "UPDATE password_resets SET attempts = ? WHERE email = ?",
-                    (attempts, email),
-                )
-            conn.commit()
-            raise HTTPException(status_code=400, detail=PASSWORD_RESET_ERROR)
+                user.password_hash = bcrypt.hashpw(
+                    password_bytes, bcrypt.gensalt()
+                ).decode("utf-8")
+                session.delete(pending)
 
-        password_hash = bcrypt.hashpw(password_bytes, bcrypt.gensalt()).decode("utf-8")
-        updated = conn.execute(
-            "UPDATE users SET password_hash = ? WHERE email = ?",
-            (password_hash, email),
-        )
-        conn.execute("DELETE FROM password_resets WHERE email = ?", (email,))
-        conn.commit()
-
-        if updated.rowcount == 0:
-            raise HTTPException(status_code=400, detail=PASSWORD_RESET_ERROR)
+    if failure:
+        raise HTTPException(status_code=400, detail=failure)
 
     return {"status": "password_updated"}
 
@@ -1128,17 +1233,13 @@ def start_job(
 
 @app.get("/api/jobs")
 def list_jobs(user: dict = Depends(get_current_user)):
-    jobs = []
-    for path in JOBS_DIR.glob("*.json"):
-        try:
-            with jobs_lock:
-                job = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if job.get("owner_id") == user["id"]:
-            jobs.append(job)
-    jobs.sort(key=lambda job: job.get("created_at", ""), reverse=True)
-    return jobs
+    with session_scope() as session:
+        jobs = session.scalars(
+            select(Job)
+            .where(Job.owner_id == user["id"])
+            .order_by(Job.created_at.desc())
+        )
+        return [job_to_dict(job) for job in jobs]
 
 
 @app.get("/api/jobs/{job_id}")
@@ -1152,7 +1253,11 @@ def delete_job(job_id: str, user: dict = Depends(get_current_user)):
     if job["status"] in {"QUEUED", "PROCESSING", "PACKAGING"}:
         raise HTTPException(status_code=409, detail="Job is still running")
     remove_job_files(job["id"])
-    job_path(job["id"]).unlink(missing_ok=True)
+    with session_scope() as session:
+        record = session.get(Job, job["id"])
+        if record is None or record.owner_id != user["id"]:
+            raise HTTPException(status_code=404, detail="Job not found")
+        session.delete(record)
 
 
 @app.get("/api/jobs/{job_id}/predictions")
@@ -1162,6 +1267,134 @@ def get_predictions(job_id: str, user: dict = Depends(get_current_user)):
     if job["status"] != "COMPLETED" or not path.exists():
         raise HTTPException(status_code=409, detail="Results are not ready")
     return FileResponse(path, media_type="application/json")
+
+
+@app.get("/api/jobs/{job_id}/gallery")
+def get_job_gallery(
+    job_id: str,
+    page: int = Query(default=1, ge=1),
+    limit: int = Query(default=20, ge=1, le=100),
+    filter_by: Literal[
+        "all", "with_detections", "no_detections", "failed"
+    ] = Query(default="all", alias="filter"),
+    search: str = Query(default="", max_length=200),
+    user: dict = Depends(get_current_user),
+):
+    job = get_owned_job(job_id, user)
+    if job["status"] != "COMPLETED":
+        raise HTTPException(status_code=409, detail="Results are not ready")
+
+    try:
+        predictions_path = gallery_predictions_file(job["id"])
+        stat = predictions_path.stat()
+    except (HTTPException, OSError):
+        raise HTTPException(status_code=409, detail="Results are not ready")
+    predictions = load_gallery_predictions(
+        str(predictions_path.resolve()), stat.st_mtime_ns, stat.st_size
+    )
+
+    items = []
+    for index, prediction in enumerate(predictions, start=1):
+        source_name = prediction.get("image")
+        if not isinstance(source_name, str) or not source_name:
+            continue
+        filename = PurePosixPath(source_name.replace("\\", "/")).name
+        detections = prediction.get("detections")
+        if not isinstance(detections, list):
+            detections = []
+        safe_detections = [
+            {
+                "class_id": detection.get("class_id"),
+                "class_name": detection.get("class_name"),
+                "confidence": detection.get("confidence"),
+                "box": detection.get("box"),
+            }
+            for detection in detections
+            if isinstance(detection, dict)
+        ]
+        if prediction.get("error"):
+            status = "failed"
+        elif safe_detections:
+            status = "with_detections"
+        else:
+            status = "no_detections"
+        items.append(
+            {
+                "index": index,
+                "filename": filename or f"Image {index}",
+                "status": status,
+                "detection_count": len(safe_detections),
+                "detections": safe_detections,
+                "thumbnail_url": (
+                    f"/api/jobs/{job['id']}/gallery/images/{index}?size=thumbnail"
+                ),
+                "image_url": f"/api/jobs/{job['id']}/gallery/images/{index}?size=full",
+            }
+        )
+
+    normalized_search = search.casefold().strip()
+    filtered_items = [
+        item
+        for item in items
+        if (filter_by == "all" or item["status"] == filter_by)
+        and (not normalized_search or normalized_search in item["filename"].casefold())
+    ]
+    total = len(filtered_items)
+    start = (page - 1) * limit
+    return {
+        "items": filtered_items[start : start + limit],
+        "total": total,
+        "page": page,
+        "limit": limit,
+        "pages": math.ceil(total / limit),
+    }
+
+
+@app.get("/api/jobs/{job_id}/gallery/images/{image_index}")
+def get_gallery_image(
+    job_id: str,
+    image_index: int,
+    size: Literal["thumbnail", "full"] = Query(default="thumbnail"),
+    user: dict = Depends(get_current_user),
+):
+    job = get_owned_job(job_id, user)
+    if job["status"] != "COMPLETED":
+        raise HTTPException(status_code=409, detail="Results are not ready")
+
+    try:
+        predictions_path = gallery_predictions_file(job["id"])
+        stat = predictions_path.stat()
+    except (HTTPException, OSError):
+        raise HTTPException(status_code=404, detail="Image not found")
+    predictions = load_gallery_predictions(
+        str(predictions_path.resolve()), stat.st_mtime_ns, stat.st_size
+    )
+    if image_index < 1 or image_index > len(predictions):
+        raise HTTPException(status_code=404, detail="Image not found")
+    source_name = predictions[image_index - 1].get("image")
+    if not isinstance(source_name, str):
+        raise HTTPException(status_code=404, detail="Image not found")
+    image_path = gallery_image_path(job["id"], image_index, source_name)
+
+    try:
+        stat = image_path.stat()
+        if size == "thumbnail":
+            content = create_gallery_thumbnail(
+                str(image_path), stat.st_mtime_ns, stat.st_size
+            )
+            return Response(
+                content=content,
+                media_type="image/jpeg",
+                headers={"Cache-Control": "private, max-age=300"},
+            )
+    except (OSError, Image.DecompressionBombError, ValueError):
+        raise HTTPException(status_code=404, detail="Image not found")
+
+    return FileResponse(
+        image_path,
+        media_type=mimetypes.guess_type(image_path.name)[0] or "application/octet-stream",
+        headers={"Cache-Control": "private, max-age=300"},
+    )
 
 
 @app.get("/api/jobs/{job_id}/result")

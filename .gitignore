@@ -4,6 +4,7 @@
 jwt_secret.key
 
 # Local data created at runtime
+datamind.db
 users.db
 *.db
 *.sqlite3
